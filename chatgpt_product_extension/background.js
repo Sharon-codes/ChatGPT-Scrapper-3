@@ -81,7 +81,7 @@ async function saveEventLog(payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       // Add timeout to prevent hanging requests
-      signal: AbortSignal.timeout(30000), // 30 second timeout
+      signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined, // 30 second timeout (fallback for older browsers)
     });
 
     if (!res.ok) {
@@ -118,12 +118,15 @@ async function saveEventLog(payload) {
 
 function payloadHash(p) {
   try {
+    // Include user_prompt_text in hash for better deduplication
+    const hashContent = [
+      p.conversation_id || "",
+      (p.raw_chatgpt_text || "").trim(),
+      (p.user_prompt_text || "").trim()
+    ].join("|");
+    
     return btoa(
-      unescape(
-        encodeURIComponent(
-          (p.conversation_id || "") + "|" + (p.raw_chatgpt_text || "").trim()
-        )
-      )
+      unescape(encodeURIComponent(hashContent))
     ).slice(0, 120);
   } catch (_) {
     return String(Date.now());
@@ -134,14 +137,30 @@ async function queueIngest(payload) {
   try {
     const queue = await getQueue();
     const ph = payloadHash(payload);
+    
+    // Check for duplicates by hash
     const exists = queue.some((q) => q.hash === ph);
     if (exists) {
-      console.log("Duplicate payload suppressed (hash match)");
+      console.log("Duplicate payload suppressed (hash match):", ph.slice(0, 20) + "...");
       return;
     }
-    queue.push({ payload, retries: 0, timestamp: Date.now(), hash: ph });
+    
+    // Additional duplicate check: same conversation + similar content within last 30 seconds
+    const now = Date.now();
+    const recentDuplicate = queue.find(q => 
+      q.payload.conversation_id === payload.conversation_id &&
+      (now - q.timestamp) < 30000 && // within 30 seconds
+      q.payload.raw_chatgpt_text === payload.raw_chatgpt_text
+    );
+    
+    if (recentDuplicate) {
+      console.log("Duplicate payload suppressed (recent similar content)");
+      return;
+    }
+    
+    queue.push({ payload, retries: 0, timestamp: now, hash: ph });
     await saveQueue(queue);
-    console.log("Payload queued, queue length:", queue.length);
+    console.log("Payload queued, queue length:", queue.length, "hash:", ph.slice(0, 20) + "...");
     processQueue();
   } catch (error) {
     console.error("Error queueing payload:", error);
@@ -212,7 +231,7 @@ async function processQueue() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(item.payload),
         // Add timeout to prevent hanging requests
-        signal: AbortSignal.timeout(30000), // 30 second timeout
+        signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined, // 30 second timeout (fallback for older browsers)
       });
 
       console.log("Backend response status:", response.status);

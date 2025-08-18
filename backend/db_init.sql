@@ -56,12 +56,34 @@ CREATE INDEX IF NOT EXISTS idx_clicked_conv ON public.chatgpt_clicked_products(c
 CREATE INDEX IF NOT EXISTS idx_clicked_product_id ON public.chatgpt_clicked_products(product_id);
 CREATE INDEX IF NOT EXISTS idx_clicked_captured ON public.chatgpt_clicked_products(captured_at);
 
+-- New columns for prompt capture and idempotency (development)
+ALTER TABLE public.chatgpt_raw
+  ADD COLUMN IF NOT EXISTS user_prompt_text TEXT,
+  ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE public.chatgpt_clicked_products
+  ADD COLUMN IF NOT EXISTS content_hash TEXT;
+
+-- Unique indexes for idempotency (development)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_chatgpt_raw_content_hash ON public.chatgpt_raw(content_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_chatgpt_clicked_content_hash ON public.chatgpt_clicked_products(content_hash);
+
 -- Indexes (production)
 CREATE INDEX IF NOT EXISTS idx_internal_raw_conv ON internal.raw(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_internal_raw_captured ON internal.raw(captured_at);
 CREATE INDEX IF NOT EXISTS idx_internal_clicked_conv ON internal.clicked_products(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_internal_clicked_pid ON internal.clicked_products(product_id);
 CREATE INDEX IF NOT EXISTS idx_internal_clicked_captured ON internal.clicked_products(captured_at);
+
+-- New columns for prompt capture and idempotency (production)
+ALTER TABLE internal.raw
+  ADD COLUMN IF NOT EXISTS user_prompt_text TEXT,
+  ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE internal.clicked_products
+  ADD COLUMN IF NOT EXISTS content_hash TEXT;
+
+-- Unique indexes for idempotency (production)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_internal_raw_content_hash ON internal.raw(content_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_internal_clicked_content_hash ON internal.clicked_products(content_hash);
 
 -- =========================
 -- CLEANUP: DROP UNWANTED COLUMNS FROM OLD TABLES (if they exist)
@@ -85,8 +107,7 @@ DO $$ BEGIN
       DROP COLUMN IF EXISTS avg_rating,
       DROP COLUMN IF EXISTS num_ratings,
       DROP COLUMN IF EXISTS geotags,
-      DROP COLUMN IF EXISTS extras,
-      DROP COLUMN IF EXISTS content_hash;
+      DROP COLUMN IF EXISTS extras;
     -- Drop related indexes if present
     DROP INDEX IF EXISTS idx_chatgpt_products_product_id;
     DROP INDEX IF EXISTS idx_chatgpt_products_captured_at;
@@ -111,8 +132,7 @@ DO $$ BEGIN
       DROP COLUMN IF EXISTS avg_rating,
       DROP COLUMN IF EXISTS num_ratings,
       DROP COLUMN IF EXISTS geotags,
-      DROP COLUMN IF EXISTS extras,
-      DROP COLUMN IF EXISTS content_hash;
+      DROP COLUMN IF EXISTS extras;
     DROP INDEX IF EXISTS idx_internal_products_product_id;
     DROP INDEX IF EXISTS idx_internal_products_captured_at;
     DROP INDEX IF EXISTS idx_internal_products_source;

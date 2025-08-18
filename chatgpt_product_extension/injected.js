@@ -214,6 +214,23 @@
       return parts.join('\n\n');
     }
 
+    function collectUserTexts() {
+      const texts = [];
+      const userNodes = document.querySelectorAll('[data-message-author-role="user"]');
+      userNodes.forEach(node => {
+        const content = node.querySelector('.markdown, .prose, [data-message-content="true"], article, div');
+        const raw = (content ? content.innerText : node.innerText) || '';
+        const cleaned = dedupeAndClean(raw);
+        if (cleaned && cleaned.length > 5) texts.push(cleaned);
+      });
+      return texts;
+    }
+
+    function getLatestUserPrompt() {
+      const userTexts = collectUserTexts();
+      return userTexts.length > 0 ? userTexts[userTexts.length - 1] : null;
+    }
+
     function djb2Hash(str) {
       let h = 5381;
       for (let i = 0; i < str.length; i++) {
@@ -247,6 +264,7 @@
 
         const assistantParts = collectAssistantTexts();
         const lastAssistant = assistantParts.length ? assistantParts[assistantParts.length - 1] : null;
+        const latestUserPrompt = getLatestUserPrompt();
         const heur = extractHeuristics(normalizeText(lastAssistant || fullText));
         const carouselItems = collectVisibleCarouselItems();
 
@@ -255,6 +273,7 @@
           conversation_id: conversationId,
           title: (lastAssistant ? lastAssistant.split('\n')[0].slice(0,200).trim() : null),
           raw_chatgpt_text: fullText,
+          user_prompt_text: latestUserPrompt,  // NEW: include user's latest prompt
           carousel_items: carouselItems,
           heuristics: {
             urls: heur.urls,

@@ -14,7 +14,7 @@ load_dotenv()
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
 DEBUG = ENVIRONMENT == "development"
 
-# Database Configuration
+# Database Configuration (legacy Postgres)
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:password@db:5432/chatgpt_products")
 
 # Schema configuration based on environment
@@ -50,6 +50,13 @@ CLICKED_TABLE_NAME = DB_CONFIG["clicked_full_name"]
 # CORS Configuration
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://chat.openai.com,https://chatgpt.com").split(",")
 
+# S3 Storage Configuration (primary storage)
+S3_REGION = os.getenv("S3_REGION", "us-west-2")
+S3_BUCKET = os.getenv("S3_BUCKET", "")
+S3_PREFIX = os.getenv("S3_PREFIX", "chatgpt-products")
+S3_RAW_PREFIX = os.getenv("S3_RAW_PREFIX", f"{S3_PREFIX}/raw")
+S3_CLICKED_PREFIX = os.getenv("S3_CLICKED_PREFIX", f"{S3_PREFIX}/clicked")
+
 # Security Configuration
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-in-production")
 
@@ -70,7 +77,15 @@ def get_database_info() -> Dict[str, Any]:
         "raw_table_full_name": DB_CONFIG["raw_full_name"],
         "clicked_table_full_name": DB_CONFIG["clicked_full_name"],
         "database_url": DATABASE_URL.replace(DATABASE_URL.split("@")[0].split(":")[-1], "***") if "@" in DATABASE_URL else "***",
-        "description": DB_CONFIG["description"]
+        "description": DB_CONFIG["description"],
+        "storage": {
+            "provider": "aws-s3",
+            "region": S3_REGION,
+            "bucket": S3_BUCKET,
+            "prefix": S3_PREFIX,
+            "raw_prefix": S3_RAW_PREFIX,
+            "clicked_prefix": S3_CLICKED_PREFIX,
+        }
     }
 
 def is_production() -> bool:
@@ -84,10 +99,11 @@ def is_development() -> bool:
 # Print configuration on startup
 if __name__ == "__main__":
     print(f"🔧 Configuration loaded for {ENVIRONMENT} environment")
+    print(f"📦 S3: bucket={S3_BUCKET or '(unset)'} region={S3_REGION} prefix={S3_PREFIX}")
     print(f"📊 Raw Table: {DB_CONFIG['raw_full_name']}")
     print(f"📊 Clicked Table: {DB_CONFIG['clicked_full_name']}")
     print(f"🌐 CORS Origins: {', '.join(ALLOWED_ORIGINS)}")
     print(f"🔒 Secret Key: {'***' if is_production() else SECRET_KEY}")
 else:
     # Print configuration when module is imported
-    print(f"🚀 {ENVIRONMENT.upper()} mode: Using {DB_CONFIG['raw_full_name']} and {DB_CONFIG['clicked_full_name']}")
+    print(f"🚀 {ENVIRONMENT.upper()} mode: Using S3 bucket={S3_BUCKET or '(unset)'} prefix={S3_PREFIX}")

@@ -6,18 +6,18 @@ from typing import Optional, Any, Dict, List
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import asyncpg
 from dotenv import load_dotenv
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from datetime import datetime
 import re
+import aioboto3
 
 # Import configuration
 from config import (
-    ENVIRONMENT, DATABASE_URL, ALLOWED_ORIGINS,
-    DB_SCHEMA, RAW_TABLE_NAME, CLICKED_TABLE_NAME,
-    get_database_info, is_production
+    ENVIRONMENT, ALLOWED_ORIGINS,
+    get_database_info, is_production,
+    S3_REGION, S3_BUCKET, S3_RAW_PREFIX, S3_CLICKED_PREFIX
 )
 
 load_dotenv()
@@ -33,13 +33,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-db_pool: Optional[asyncpg.pool.Pool] = None
+aws_session: Optional[aioboto3.Session] = None
 
 class IngestPayload(BaseModel):
     source: str = "chatgpt-extension"
     conversation_id: Optional[str] = None
     title: Optional[str] = None
     raw_chatgpt_text: Optional[str] = ""
+    user_prompt_text: Optional[str] = None  # NEW: capture user's prompt
     carousel_items: Optional[List[Dict[str, Any]]] = None
     # Backward-compat fields retained but ignored
     product_object: Optional[Dict[str, Any]] = None
@@ -61,64 +62,43 @@ class EventLogPayload(BaseModel):
     clicked_at: Optional[str] = None  # ISO string
     events: List[Dict[str, Any]]
 
-async def wait_for_db(uri: str, retries: int = 12, delay: float = 2.0):
-    """Wait for Aurora PostgreSQL to be ready and return a pool with proper SSL."""
-    last_exc = None
-    
-    # Parse the original URI and add SSL requirements for Aurora if not present
-    if "sslmode=" not in uri:
-        separator = "&" if "?" in uri else "?"
-        uri = f"{uri}{separator}sslmode=require"
-    
-    for attempt in range(retries):
-        try:
-            pool = await asyncpg.create_pool(
-                uri, 
-                min_size=2, 
-                max_size=15,  # Increased for Aurora
-                command_timeout=60,  # 1 minute
-                server_settings={
-                    'application_name': 'chatgpt_product_scraper_aurora',
-                    'statement_timeout': '120000',  # 2 minutes
-                    'idle_in_transaction_session_timeout': '300000'  # 5 minutes
-                }
-            )
-            
-            # Test the connection
-            async with pool.acquire() as conn:
-                await conn.execute("SELECT 1")
-            
-            print(f"✅ Aurora connection established successfully on attempt {attempt + 1}")
-            return pool
-            
-        except Exception as e:
-            last_exc = e
-            print(f"Database connection attempt {attempt + 1}/{retries} failed: {e}")
-            if attempt < retries - 1:
-                await asyncio.sleep(delay)
-    
-    print(f"❌ Failed to connect to Aurora after {retries} attempts")
-    raise last_exc
+def _sanitize_id(text: str) -> str:
+    t = (text or "").strip()
+    return re.sub(r"[^a-zA-Z0-9_-]", "", t) or "noid"
+
+def _now_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+def _build_raw_key(conversation_id: str, content_hash: str, captured_at: str) -> str:
+    date_part = (captured_at or _now_iso())[:10]
+    conv = _sanitize_id(conversation_id or "noid")
+    return f"{S3_RAW_PREFIX}/{date_part}/{conv}/{content_hash}.json"
+
+def _build_clicked_key(conversation_id: str, content_hash: str, captured_at: str) -> str:
+    date_part = (captured_at or _now_iso())[:10]
+    conv = _sanitize_id(conversation_id or "noid")
+    return f"{S3_CLICKED_PREFIX}/{date_part}/{conv}/{content_hash}.json"
 
 @app.on_event("startup")
 async def startup():
-    global db_pool
-    db_pool = await wait_for_db(DATABASE_URL)
-    # Create table if missing
-    sql_path = os.path.join(os.path.dirname(__file__), "db_init.sql")
-    with open(sql_path, "r") as fh:
-        sql = fh.read()
-    async with db_pool.acquire() as conn:
-        await conn.execute(sql)
+    global aws_session
+    aws_session = aioboto3.Session(region_name=S3_REGION)
+    # Verify S3 bucket access
+    try:
+        async with aws_session.client("s3", region_name=S3_REGION) as s3:
+            await s3.head_bucket(Bucket=S3_BUCKET)
+        print("✅ Connected to S3 bucket", S3_BUCKET)
+    except Exception as e:
+        print("❌ S3 bucket check failed:", e)
+        # Do not crash; endpoints will raise on use
     # Ensure event_logs directory exists under static
     event_dir = os.path.join(os.path.dirname(__file__), "static", "event_logs")
     os.makedirs(event_dir, exist_ok=True)
 
 @app.on_event("shutdown")
 async def shutdown():
-    global db_pool
-    if db_pool:
-        await db_pool.close()
+    # No explicit shutdown needed for aioboto3
+    return
 
 # -------------------------
 # API ROUTES under /api
@@ -126,39 +106,50 @@ async def shutdown():
 
 @app.post("/api/ingest")
 async def ingest(payload: IngestPayload):
-    global db_pool
-    if db_pool is None:
-        raise HTTPException(503, "DB not ready")
+    global aws_session
+    if aws_session is None:
+        raise HTTPException(503, "Storage not ready")
     raw_text = payload.raw_chatgpt_text or ""
+    user_prompt = payload.user_prompt_text or ""
     conv_id = (payload.conversation_id or "").strip()
     title = (payload.title or (raw_text.split("\n")[0].strip() if raw_text else None))
 
-    # Insert into RAW table
-    query = f"""
-    INSERT INTO {RAW_TABLE_NAME}
-    (source, conversation_id, title, raw_chatgpt_text, carousel_items)
-    VALUES ($1,$2,$3,$4,$5)
-    RETURNING id
-    """
+    # Generate content hash for idempotency
+    content_for_hash = f"{conv_id}|{raw_text.strip()}|{user_prompt.strip()}"
+    content_hash = hashlib.sha256(content_for_hash.encode("utf-8")).hexdigest()
 
-    carousel_items_json = json.dumps(payload.carousel_items) if payload.carousel_items else None
+    captured_at = _now_iso()
+    obj = {
+        "id": content_hash,
+        "captured_at": captured_at,
+        "source": payload.source,
+        "conversation_id": conv_id or None,
+        "title": title,
+        "raw_chatgpt_text": raw_text,
+        "user_prompt_text": user_prompt or None,
+        "carousel_items": payload.carousel_items or None,
+        "content_hash": content_hash,
+    }
+    key = _build_raw_key(conv_id, content_hash, captured_at)
 
-    values = [
-        payload.source,
-        conv_id,
-        title,
-        raw_text,
-        carousel_items_json,
-    ]
-
-    async with db_pool.acquire() as conn:
-        try:
-            row = await conn.fetchrow(query, *values)
-            if row and "id" in row:
-                return {"ok": True, "inserted_id": row["id"]}
-            return {"ok": False}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+    try:
+        async with aws_session.client("s3", region_name=S3_REGION) as s3:
+            # Check for duplicate
+            try:
+                await s3.head_object(Bucket=S3_BUCKET, Key=key)
+                return {"ok": True, "inserted_id": content_hash, "status": "duplicate_skipped"}
+            except Exception:
+                # Not found -> proceed to upload
+                pass
+            await s3.put_object(
+                Bucket=S3_BUCKET,
+                Key=key,
+                Body=json.dumps(obj).encode("utf-8"),
+                ContentType="application/json",
+            )
+        return {"ok": True, "inserted_id": content_hash, "status": "inserted"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/event-log")
 async def save_event_log(payload: EventLogPayload):
@@ -223,15 +214,9 @@ async def list_event_logs():
 async def health_check():
     """Health check endpoint for App Runner"""
     try:
-        if db_pool:
-            async with db_pool.acquire() as conn:
-                await conn.execute("SELECT 1")
-            return {
-                "status": "healthy", 
-                "database": "connected", 
-                **get_database_info()
-            }
-        return {"status": "unhealthy", "database": "disconnected", "environment": ENVIRONMENT}
+        async with aws_session.client("s3", region_name=S3_REGION) as s3:
+            await s3.head_bucket(Bucket=S3_BUCKET)
+        return {"status": "healthy", "storage": "s3", **get_database_info()}
     except Exception as e:
         return {"status": "unhealthy", "error": str(e), "environment": ENVIRONMENT}
 
@@ -413,8 +398,8 @@ def _safe_float_from_text(text: Optional[str]) -> Optional[float]:
         return None
 
 async def persist_product_entities_from_events(events: List[Dict[str, Any]], conversation_id: str, source: str, related_filename: str):
-    global db_pool
-    if db_pool is None:
+    global aws_session
+    if aws_session is None:
         return {"saved": 0}
 
     def extract_entities() -> List[Dict[str, Any]]:
@@ -450,7 +435,7 @@ async def persist_product_entities_from_events(events: List[Dict[str, Any]], con
         return {"saved": 0}
 
     saved = 0
-    async with db_pool.acquire() as conn:
+    async with aws_session.client("s3", region_name=S3_REGION) as s3:
         for ent in entities:
             title = (
                 (ent.get("product") or {}).get("title")
@@ -467,67 +452,101 @@ async def persist_product_entities_from_events(events: List[Dict[str, Any]], con
 
             extras = {"from_event_log": True, "event_log_filename": related_filename}
 
-            # Compute hash for idempotency on entity content
+            # Generate content hash and object to store
             ent_json = json.dumps(ent, sort_keys=True, ensure_ascii=False)
-            content_hash = hashlib.sha256(f"{conversation_id}|entity|{ent_json}".encode("utf-8")).hexdigest()
-
-            query = f"""
-            INSERT INTO {CLICKED_TABLE_NAME}
-            (source, conversation_id, product_id, title, product_object)
-            VALUES ($1,$2,$3,$4,$5)
-            RETURNING id
-            """
-
-            product_object_json = ent_json
-
-            row = await conn.fetchrow(
-                query,
-                source,
-                conversation_id,
-                product_id,
-                title,
-                product_object_json,
+            clicked_content_hash = hashlib.sha256(f"{conversation_id}|entity|{ent_json}".encode("utf-8")).hexdigest()
+            captured_at = _now_iso()
+            record = {
+                "id": clicked_content_hash,
+                "captured_at": captured_at,
+                "source": source,
+                "conversation_id": conversation_id or None,
+                "product_id": product_id,
+                "title": title,
+                "product_object": json.loads(ent_json),
+                "content_hash": clicked_content_hash,
+            }
+            key = _build_clicked_key(conversation_id, clicked_content_hash, captured_at)
+            # Check duplicate
+            try:
+                await s3.head_object(Bucket=S3_BUCKET, Key=key)
+                continue
+            except Exception:
+                pass
+            await s3.put_object(
+                Bucket=S3_BUCKET,
+                Key=key,
+                Body=json.dumps(record).encode("utf-8"),
+                ContentType="application/json",
             )
-            if row and "id" in row:
-                saved += 1
+            saved += 1
     return {"saved": saved}
 
 
 @app.get("/api/products")
 async def list_products(limit: int = 10, offset: int = 0):
-    global db_pool
-    if db_pool is None:
-        raise HTTPException(503, "DB not ready")
-    async with db_pool.acquire() as conn:
-        count_row = await conn.fetchrow(f"SELECT COUNT(1) AS c FROM {CLICKED_TABLE_NAME}")
-        rows = await conn.fetch(
-            f"""
-            SELECT id, captured_at, source, conversation_id, product_id, title, product_object
-            FROM {CLICKED_TABLE_NAME}
-            ORDER BY id DESC
-            LIMIT $1 OFFSET $2
-            """,
-            limit,
-            offset,
-        )
-        # asyncpg returns dict-like rows serializable by FastAPI
-        return {"ok": True, "count": count_row["c"], "products": [dict(r) for r in rows]}
+    global aws_session
+    if aws_session is None:
+        raise HTTPException(503, "Storage not ready")
+    items: List[Dict[str, Any]] = []
+    try:
+        async with aws_session.client("s3", region_name=S3_REGION) as s3:
+            continuation: Optional[str] = None
+            candidates: List[Dict[str, Any]] = []
+            while True:
+                kwargs = {"Bucket": S3_BUCKET, "Prefix": S3_CLICKED_PREFIX, "MaxKeys": 1000}
+                if continuation:
+                    kwargs["ContinuationToken"] = continuation
+                resp = await s3.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents", []):
+                    candidates.append(obj)
+                if not resp.get("IsTruncated"):
+                    break
+                continuation = resp.get("NextContinuationToken")
+                if len(candidates) >= offset + limit:
+                    # We have enough to serve current page
+                    break
+            # Sort newest first by LastModified
+            candidates.sort(key=lambda o: o.get("LastModified", datetime.min), reverse=True)
+            page = candidates[offset: offset + limit]
+            for obj in page:
+                k = obj["Key"]
+                body = await s3.get_object(Bucket=S3_BUCKET, Key=k)
+                data = json.loads((await body["Body"].read()).decode("utf-8"))
+                items.append(data)
+        return {"ok": True, "count": len(items), "products": items}
+    except Exception as e:
+        raise HTTPException(500, str(e))
 
 @app.get("/api/raw")
 async def list_raw(limit: int = 10, offset: int = 0):
-    global db_pool
-    if db_pool is None:
-        raise HTTPException(503, "DB not ready")
-    async with db_pool.acquire() as conn:
-        count_row = await conn.fetchrow(f"SELECT COUNT(1) AS c FROM {RAW_TABLE_NAME}")
-        rows = await conn.fetch(
-            f"""
-            SELECT id, captured_at, source, conversation_id, title, raw_chatgpt_text, carousel_items
-            FROM {RAW_TABLE_NAME}
-            ORDER BY id DESC
-            LIMIT $1 OFFSET $2
-            """,
-            limit,
-            offset,
-        )
-        return {"ok": True, "count": count_row["c"], "raw": [dict(r) for r in rows]}
+    global aws_session
+    if aws_session is None:
+        raise HTTPException(503, "Storage not ready")
+    items: List[Dict[str, Any]] = []
+    try:
+        async with aws_session.client("s3", region_name=S3_REGION) as s3:
+            continuation: Optional[str] = None
+            candidates: List[Dict[str, Any]] = []
+            while True:
+                kwargs = {"Bucket": S3_BUCKET, "Prefix": S3_RAW_PREFIX, "MaxKeys": 1000}
+                if continuation:
+                    kwargs["ContinuationToken"] = continuation
+                resp = await s3.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents", []):
+                    candidates.append(obj)
+                if not resp.get("IsTruncated"):
+                    break
+                continuation = resp.get("NextContinuationToken")
+                if len(candidates) >= offset + limit:
+                    break
+            candidates.sort(key=lambda o: o.get("LastModified", datetime.min), reverse=True)
+            page = candidates[offset: offset + limit]
+            for obj in page:
+                k = obj["Key"]
+                body = await s3.get_object(Bucket=S3_BUCKET, Key=k)
+                data = json.loads((await body["Body"].read()).decode("utf-8"))
+                items.append(data)
+        return {"ok": True, "count": len(items), "raw": items}
+    except Exception as e:
+        raise HTTPException(500, str(e))
